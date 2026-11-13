@@ -142,7 +142,15 @@ TMP_EMPTY="$(mktemp /tmp/tp-empty.XXXXXX.json)"
 TMP_UNKNOWN="$(mktemp /tmp/tp-layer-unknown.XXXXXX.json)"
 TMP_DISABLE="$(mktemp /tmp/tp-layer-disable.XXXXXX.json)"
 TMP_OVERRIDE="$(mktemp /tmp/tp-layer-override.XXXXXX.json)"
-trap 'rm -f "$TMP_VERB" "$TMP_EMPTY" "$TMP_UNKNOWN" "$TMP_DISABLE" "$TMP_OVERRIDE"' EXIT
+TMP_GLOBSTAR="$(mktemp /tmp/tp-globstar.XXXXXX.json)"
+TMP_GLOBSTAR_LS="$(mktemp /tmp/tp-globstar-ls.XXXXXX.json)"
+trap 'rm -f "$TMP_VERB" "$TMP_EMPTY" "$TMP_UNKNOWN" "$TMP_DISABLE" "$TMP_OVERRIDE" "$TMP_GLOBSTAR" "$TMP_GLOBSTAR_LS"' EXIT
+cat > "$TMP_GLOBSTAR" <<'EOF'
+{"rules": [{"id": "no-globstar", "unquoted_globstar": true, "reason": "the shell would walk the tree"}]}
+EOF
+cat > "$TMP_GLOBSTAR_LS" <<'EOF'
+{"rules": [{"id": "no-globstar-ls", "command": "ls", "unquoted_globstar": true, "reason": "the shell would walk the tree"}]}
+EOF
 cat > "$TMP_VERB" <<'EOF'
 {"rules": [{"id": "default-deny-verb", "command": "guardctl", "subcommand": "namespace", "verb_not_in": ["get", "list"], "reason": "unknown verbs are unsafe"}]}
 EOF
@@ -172,6 +180,28 @@ LAYERS="$RULES:$TMP_UNKNOWN" t ALLOW 'rg foo /tmp'
 LAYERS="$RULES:$TMP_DISABLE" t ALLOW 'less /etc/hosts'
 LAYERS="$RULES:$TMP_DISABLE" t BLOCK 'vim x'
 LAYERS="$RULES:$TMP_OVERRIDE" t ALLOW 'vim x'
+
+echo "== unquoted_globstar: only a ** the shell would expand recursively =="
+LAYERS="$TMP_GLOBSTAR" t BLOCK 'ls src/**/*.rs'
+LAYERS="$TMP_GLOBSTAR" t BLOCK 'wc -l **/*.py'
+LAYERS="$TMP_GLOBSTAR" t BLOCK 'ls docs/**'
+LAYERS="$TMP_GLOBSTAR" t BLOCK "bash -c 'ls src/**/*.rs'"
+LAYERS="$TMP_GLOBSTAR" t BLOCK 'echo $(ls src/**/*.rs)'
+LAYERS="$TMP_GLOBSTAR" t BLOCK "ls src/*''*/x"
+LAYERS="$TMP_GLOBSTAR" t BLOCK 'ls {**,*.py}'
+LAYERS="$TMP_GLOBSTAR" t BLOCK 'ls src/{**/*.py,*.txt}'
+LAYERS="$TMP_GLOBSTAR" t BLOCK 'ls **{,/*.py}'
+LAYERS="$TMP_GLOBSTAR_LS" t BLOCK "echo '**/*.py'; ls **/*.py"
+LAYERS="$TMP_GLOBSTAR_LS" t ALLOW "ls '**/*.py'; echo **/*.py"
+LAYERS="$TMP_GLOBSTAR_LS" t ALLOW "echo **/*.py; ls '**/*.py'"
+LAYERS="$TMP_GLOBSTAR" t ALLOW 'echo 2**20 "docs/**"'
+LAYERS="$TMP_GLOBSTAR" t ALLOW "python3 -c 'print(2**20)'"
+LAYERS="$TMP_GLOBSTAR" t ALLOW 'echo "**done**"'
+LAYERS="$TMP_GLOBSTAR" t ALLOW "sl diff -c . -I '**/test_*.py'"
+LAYERS="$TMP_GLOBSTAR" t ALLOW 'ls src/\*\*/x'
+LAYERS="$TMP_GLOBSTAR" t ALLOW 'echo 2**20'
+LAYERS="$TMP_GLOBSTAR" t ALLOW 'echo $((2**20))'
+LAYERS="$TMP_GLOBSTAR" t ALLOW 'ls src/*/x'
 
 echo "== lint =="
 if BASHGUARD_RULES="$RULES" "$DIR/cc-hook.sh" --lint | grep -q '^OK$'; then

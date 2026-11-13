@@ -36,6 +36,8 @@
  *   any_flag:           at least one of these tokens appears in seg
  *   any_flag_regex:     regex matched (anchored) against tokens starting "-"
  *   arg_regex:          regex searched against seg[1..] joined by spaces
+ *   unquoted_globstar:  a word has `**` as a whole path component, typed
+ *                       outside quotes, so the shell may expand it
  *   python_target_in:   python script/module invoked (basename, no .py)
  *                       is in this list; handles `python3 X.py`,
  *                       `python3 -m X`, `./X.py`
@@ -220,6 +222,8 @@ export interface Token {
   text: string;
   /** Chain/group operator that separates segments. */
   op: boolean;
+  /** The word holds a `**` typed outside quotes and escapes. */
+  globstar?: boolean;
 }
 
 export interface TokenizeResult {
@@ -248,6 +252,11 @@ export function tokenize(cmd: string): TokenizeResult {
   const substitutions: string[] = [];
   let word = "";
   let wordStarted = false;
+  // Length of `word` just after an unquoted `*` was appended. A second
+  // unquoted `*` arriving at that same length sits right next to it, even
+  // across an empty quoted string (`*''*` globs like `**`).
+  let unquotedStarEnd = -1;
+  let wordGlobstar = false;
   let i = 0;
   const n = cmd.length;
   // Heredocs queued on the current line; bodies skipped at the newline.
@@ -255,10 +264,12 @@ export function tokenize(cmd: string): TokenizeResult {
 
   const pushWord = () => {
     if (wordStarted) {
-      tokens.push({ text: word, op: false });
+      tokens.push(wordGlobstar ? { text: word, op: false, globstar: true } : { text: word, op: false });
       word = "";
       wordStarted = false;
     }
+    unquotedStarEnd = -1;
+    wordGlobstar = false;
   };
   const pushOp = (t: string) => {
     pushWord();
@@ -563,6 +574,15 @@ export function tokenize(cmd: string): TokenizeResult {
       continue;
     }
 
+    if (c === "*") {
+      if (unquotedStarEnd === word.length) wordGlobstar = true;
+      word += c;
+      unquotedStarEnd = word.length;
+      wordStarted = true;
+      i += 1;
+      continue;
+    }
+
     word += c;
     wordStarted = true;
     i += 1;
@@ -572,9 +592,9 @@ export function tokenize(cmd: string): TokenizeResult {
 }
 
 /** Split a token stream into command segments on chain operators. */
-export function splitSegments(tokens: Token[]): string[][] {
-  const segments: string[][] = [];
-  let current: string[] = [];
+export function splitSegmentTokens(tokens: Token[]): Token[][] {
+  const segments: Token[][] = [];
+  let current: Token[] = [];
   for (const t of tokens) {
     if (t.op && OP_CHAIN.has(t.text)) {
       if (current.length > 0) {
@@ -582,11 +602,15 @@ export function splitSegments(tokens: Token[]): string[][] {
         current = [];
       }
     } else {
-      current.push(t.text);
+      current.push(t);
     }
   }
   if (current.length > 0) segments.push(current);
   return segments;
+}
+
+export function splitSegments(tokens: Token[]): string[][] {
+  return splitSegmentTokens(tokens).map((seg) => seg.map((t) => t.text));
 }
 
 // ---------------------------------------------------------------------------
@@ -772,6 +796,14 @@ function asList(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
 
+/** EvalContext.cache key: text of each word in the segment being judged
+    that holds an unquoted `**`. */
+const UNQUOTED_GLOBSTAR_WORDS = "unquoted_globstar_words";
+// Only `**` as a whole path component recurses (bash globstar, zsh `**/`);
+// `a**b` globs like `a*b`. Brace expansion runs first, so `{`, `,` and `}`
+// bound a component too: `src/{**,x}` becomes `src/**`.
+const GLOBSTAR_COMPONENT_RE = /(?:^|[\/{,])\*\*(?:$|[\/{,}])/;
+
 const MATCHERS = new Map<string, MatcherFn>();
 const EXEMPTERS = new Map<string, MatcherFn>();
 
@@ -818,6 +850,11 @@ registerMatcher("arg_regex", (v, seg) => {
   const re = compileRegex(v);
   if (!re) return false;
   return re.test(seg.slice(1).join(" "));
+});
+registerMatcher("unquoted_globstar", (v, seg, ctx) => {
+  if (!v) return true;
+  const words = ctx.cache.get(UNQUOTED_GLOBSTAR_WORDS) as Set<string> | undefined;
+  return words !== undefined && seg.some((t) => words.has(t) && GLOBSTAR_COMPONENT_RE.test(t));
 });
 registerMatcher("python_target_in", (v, seg) => {
   const target = pythonTarget(seg);
@@ -1066,7 +1103,8 @@ export function evaluateCommand(command: string, opts: EvaluateOptions): Verdict
     }
     const { tokens, substitutions } = tokenize(script);
     let effCwd = cwd;
-    for (const seg of splitSegments(tokens)) {
+    for (const segTokens of splitSegmentTokens(tokens)) {
+      const seg = segTokens.map((t) => t.text);
       segmentsSeen += 1;
       if (segmentsSeen > MAX_SEGMENTS || Date.now() > deadline) {
         verdict.notes.push("evaluation budget exceeded; remainder allowed");
@@ -1190,6 +1228,10 @@ export function evaluateCommand(command: string, opts: EvaluateOptions): Verdict
         }
       }
       ctx.cwd = effCwd;
+      ctx.cache.set(
+        UNQUOTED_GLOBSTAR_WORDS,
+        new Set(segTokens.filter((t) => t.globstar).map((t) => t.text)),
+      );
       for (const rule of config.rules) {
         const result = evaluateRule(rule, stripped, ctx);
         if (result === "no-match") continue;
