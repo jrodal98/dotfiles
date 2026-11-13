@@ -230,6 +230,8 @@ export interface TokenizeResult {
   tokens: Token[];
   /** Contents of $(...), `...`, <(...), >(...) — evaluated as commands. */
   substitutions: string[];
+  /** Heredoc bodies: data, never commands, but a command may read them. */
+  heredocs: string[];
 }
 
 const OP_CHAIN = new Set(["&&", "||", "|", ";", "&", "\n", "(", ")", "{", "}"]);
@@ -250,6 +252,7 @@ function isDigits(s: string): boolean {
 export function tokenize(cmd: string): TokenizeResult {
   const tokens: Token[] = [];
   const substitutions: string[] = [];
+  const heredocs: string[] = [];
   let word = "";
   let wordStarted = false;
   // Length of `word` just after an unquoted `*` was appended. A second
@@ -330,17 +333,25 @@ export function tokenize(cmd: string): TokenizeResult {
       Returns index of the first char after the last terminator line. */
   const skipHeredocBodies = (afterNewline: number): number => {
     let j = afterNewline;
+    let bodyStart = j;
     while (pendingHeredocs.length > 0 && j < n) {
       const { delim, stripTabs } = pendingHeredocs[0];
       let lineEnd = cmd.indexOf("\n", j);
       if (lineEnd === -1) lineEnd = n;
       let line = cmd.slice(j, lineEnd);
       if (stripTabs) line = line.replace(/^\t+/, "");
+      if (line === delim) {
+        heredocs.push(cmd.slice(bodyStart, j));
+        pendingHeredocs.shift();
+        bodyStart = lineEnd + 1;
+      }
       j = lineEnd + 1;
-      if (line === delim) pendingHeredocs.shift();
     }
     if (j > n) j = n;
-    if (pendingHeredocs.length > 0) pendingHeredocs = []; // unterminated: rest was body
+    if (pendingHeredocs.length > 0) {
+      heredocs.push(cmd.slice(bodyStart, j)); // unterminated: rest was body
+      pendingHeredocs = [];
+    }
     return j;
   };
 
@@ -588,7 +599,7 @@ export function tokenize(cmd: string): TokenizeResult {
     i += 1;
   }
   pushWord();
-  return { tokens, substitutions };
+  return { tokens, substitutions, heredocs };
 }
 
 /** Split a token stream into command segments on chain operators. */
@@ -1059,6 +1070,115 @@ function shellDashCPayload(seg: string[]): string | null {
   return null;
 }
 
+// curl reads the file named by these flags for the TLS handshake. It never
+// prints the file or sends its bytes, so naming a key here is not a read.
+const CURL_CREDENTIAL_FLAGS = new Set([
+  "--cert", "-E", "--key", "--cacert", "--capath",
+  "--proxy-cert", "--proxy-key", "--proxy-cacert", "--proxy-capath",
+]);
+
+/** Indices in a curl segment of the operands of its TLS credential flags. */
+function curlCredentialOperands(seg: string[]): Set<number> {
+  const operands = new Set<number>();
+  if (seg.length === 0 || baseName(seg[0]) !== "curl") return operands;
+  for (let i = 1; i + 1 < seg.length; i++) {
+    if (CURL_CREDENTIAL_FLAGS.has(seg[i])) {
+      operands.add(i + 1);
+      i += 1;
+    }
+  }
+  return operands;
+}
+
+// Commands that can reveal a shell variable without a `$NAME` reference the
+// scan below would see.
+const RUNS_UNSEEN_SCRIPT = new Set(["eval", "source", ".", "compgen"]);
+const DECLARE_BUILTINS = new Set(["declare", "typeset", "local", "readonly", "export"]);
+
+/**
+ * True when every sensitive path in `command` is only ever handed to curl as
+ * a TLS credential: it is the operand of a credential flag, or the value of
+ * a plain `NAME=path` statement whose variable is named nowhere else but in
+ * such operands. A curl segment of such a script is then judged as it would
+ * be in a script that names no sensitive path. Anything that could reach the
+ * path another way keeps the strict checks: a second mention of the variable
+ * (in a heredoc body too), indirect expansion, eval, a sourced script, a
+ * variable dump, or exporting every variable.
+ */
+function sensitivePathsAreCurlCredentialsOnly(command: string): boolean {
+  const assigned = new Set<string>();
+  const credentialRefs = new Set<string>();
+  const otherWords: string[] = [];
+  let sound = true;
+
+  const scan = (script: string, depth: number): void => {
+    if (depth > MAX_DEPTH) {
+      sound = false;
+      return;
+    }
+    const { tokens, substitutions, heredocs } = tokenize(script);
+    for (const body of heredocs) {
+      if (containsSensitiveLiteral(body)) sound = false;
+      otherWords.push(body);
+    }
+    for (const seg of splitSegments(tokens)) {
+      if (seg.some((t) => t.includes("${!"))) sound = false;
+      const stripped = stripModifiers(seg);
+      if (stripped.length === 0 && seg.every(looksLikeEnvVar)) {
+        for (const tok of seg) {
+          const eq = tok.indexOf("=");
+          const value = tok.slice(eq + 1);
+          if (containsSensitiveLiteral(value)) {
+            assigned.add(tok.slice(0, eq));
+            otherWords.push(value);
+          } else {
+            otherWords.push(tok);
+          }
+        }
+        continue;
+      }
+      const cmd = stripped.length > 0 ? baseName(stripped[0]) : "";
+      if (RUNS_UNSEEN_SCRIPT.has(cmd)) sound = false;
+      // Bare `set` dumps every variable; `set -a` exports the ones set later.
+      if (
+        cmd === "set" &&
+        (stripped.length === 1 || stripped.slice(1).some((t) => /^-[A-Za-z]*a|^allexport$/.test(t)))
+      ) {
+        sound = false;
+      }
+      if (
+        DECLARE_BUILTINS.has(cmd) &&
+        (stripped.length === 1 || stripped.slice(1).some((t) => /^[+-][A-Za-z]*[pn]/.test(t)))
+      ) {
+        sound = false;
+      }
+      const payload = stripped.length > 0 ? shellDashCPayload(stripped) : null;
+      if (payload !== null) scan(payload, depth + 1);
+      const credentialOperands = curlCredentialOperands(stripped);
+      const peeled = seg.length - stripped.length;
+      seg.forEach((tok, i) => {
+        if (i >= peeled && credentialOperands.has(i - peeled)) {
+          VAR_REF_RE.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = VAR_REF_RE.exec(tok)) !== null) credentialRefs.add(m[1]);
+          return;
+        }
+        if (containsSensitiveLiteral(tok)) sound = false;
+        otherWords.push(tok);
+      });
+    }
+    for (const sub of substitutions) scan(sub, depth + 1);
+  };
+  scan(command, 0);
+  if (!sound) return false;
+  for (const name of assigned) {
+    if (!credentialRefs.has(name)) return false;
+    const mention = new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`);
+    if (otherWords.some((w) => mention.test(w))) return false;
+  }
+  return true;
+}
+
 export function evaluateCommand(command: string, opts: EvaluateOptions): Verdict {
   const mode = opts.mode ?? process.env.BASHGUARD_MODE ?? "enforce";
   const doAudit = opts.audit ?? true;
@@ -1081,6 +1201,12 @@ export function evaluateCommand(command: string, opts: EvaluateOptions): Verdict
   // whole-script pre-scan as fallback.
   const taintedVars = new Set<string>();
   const scriptContainsSensitive = containsSensitiveLiteral(command);
+  // Decided on first use: the answer costs a second tokenization.
+  let curlCredentialsOnly: boolean | undefined;
+  const sensitivePathsOnlyFeedCurl = (): boolean => {
+    curlCredentialsOnly ??= sensitivePathsAreCurlCredentialsOnly(command);
+    return curlCredentialsOnly;
+  };
   // Pre-scan for obvious `for VAR in ... .env ...` and `VAR=... .env ...` patterns
   // so the taint is present before the first reader segment is evaluated.
   {
@@ -1171,7 +1297,18 @@ export function evaluateCommand(command: string, opts: EvaluateOptions): Verdict
       // rules so the reason is specific to the indirection.
       {
         const isConsumer = isSensitiveConsumer(stripped);
-        const refs = taintedVarRefsInSeg(stripped, taintedVars);
+        // A path that only ever serves as curl's TLS credential is not read
+        // into the session, so its operands are not references to it.
+        const credentialOperands =
+          baseName(stripped[0]) === "curl" &&
+          (scriptContainsSensitive || taintedVars.size > 0) &&
+          sensitivePathsOnlyFeedCurl()
+            ? curlCredentialOperands(stripped)
+            : undefined;
+        const refs = taintedVarRefsInSeg(
+          credentialOperands ? stripped.filter((_, i) => !credentialOperands.has(i)) : stripped,
+          taintedVars,
+        );
         if (isConsumer && refs.length > 0) {
           const fire: Fire = {
             ruleId: "no-read-dotenv-via-var",
@@ -1186,7 +1323,12 @@ export function evaluateCommand(command: string, opts: EvaluateOptions): Verdict
             verdict.decision = "block";
             return true;
           }
-        } else if (isConsumer && scriptContainsSensitive && stripped.slice(1).some((t) => t.includes("$"))) {
+        } else if (
+          isConsumer &&
+          scriptContainsSensitive &&
+          !credentialOperands &&
+          stripped.slice(1).some((t) => t.includes("$"))
+        ) {
           // Fallback: whole command contained a sensitive literal somewhere and
           // this consumer takes a variable — we can't prove the var is tainted
           // but the combination is high-risk (covers missed for/assign parses).
