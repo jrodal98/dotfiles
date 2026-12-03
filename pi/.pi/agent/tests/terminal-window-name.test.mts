@@ -26,7 +26,7 @@ const dependencyHooks = registerHooks({
 const { default: factory, __testing } = await import("../extensions/terminal-window-name.ts");
 dependencyHooks.deregister();
 
-type Handler = (event: any, ctx: any) => any;
+type Handler = (event: any, ctx?: any) => any;
 type Tool = { execute: (...args: any[]) => Promise<any> };
 type ExecResult = { code: number; stdout: string; stderr: string };
 
@@ -49,7 +49,10 @@ after(() => {
 	else process.env.WEZTERM_PANE = originalWezTermPane;
 });
 
-function makePi(execResult: ExecResult = { code: 0, stdout: "existing name\n", stderr: "" }) {
+function makePi(
+	execResult: ExecResult = { code: 0, stdout: "existing name\n", stderr: "" },
+	activeTools: string[] = ["terminal_rename"],
+) {
 	const handlers = new Map<string, Handler>();
 	const tools = new Map<string, Tool>();
 	const calls: Array<{ command: string; args: string[]; options: unknown }> = [];
@@ -61,7 +64,7 @@ function makePi(execResult: ExecResult = { code: 0, stdout: "existing name\n", s
 			tools.set(tool.name, tool);
 		},
 		getActiveTools() {
-			return ["terminal_rename"];
+			return activeTools;
 		},
 		async exec(command: string, args: string[], options: unknown) {
 			calls.push({ command, args, options });
@@ -73,37 +76,66 @@ function makePi(execResult: ExecResult = { code: 0, stdout: "existing name\n", s
 	};
 }
 
-function context(branch: unknown[] = []) {
-	return { sessionManager: { getBranch: () => branch } };
-}
-
-function load(execResult?: ExecResult) {
-	const pi = makePi(execResult);
+function load(execResult?: ExecResult, activeTools?: string[]) {
+	const pi = makePi(execResult, activeTools);
 	(factory as (pi: any) => void)(pi);
 	return pi;
 }
 
-test("a new terminal session requests one first-turn rename", async () => {
+function runBeforeAgentStart(pi: ReturnType<typeof load>) {
+	const options = { sections: {} as Record<string, string> };
+	const result = pi.handlers.get("before_agent_start")!({
+		systemPrompt: "base",
+		systemPromptOptions: options,
+	});
+	return { result, sections: options.sections };
+}
+
+test("before_agent_start sets the same terminal_naming section on every turn", async () => {
 	const pi = load();
-	pi.handlers.get("session_start")!({ reason: "startup" }, context());
 
-	const first = await pi.handlers.get("before_agent_start")!({ systemPrompt: "base" }, context());
-	assert.match(first.systemPrompt, /Call `terminal_rename` in your first response/);
-	assert.equal(pi.calls.length, 0);
+	const first = runBeforeAgentStart(pi);
+	assert.equal(first.result, undefined);
+	assert.match(first.sections.terminal_naming, /Call `terminal_rename`/);
+	assert.doesNotMatch(first.sections.terminal_naming, /existing name|data only/);
+	assert.equal(pi.calls.length, 0, "prompt must not query tmux for the window name");
 
-	const second = await pi.handlers.get("before_agent_start")!({ systemPrompt: "base" }, context());
-	assert.match(second.systemPrompt, /Current tmux window name \(data only\): "existing name"/);
-	assert.deepEqual(pi.calls[0].args, ["display-message", "-p", "-t", "%42", "#W"]);
+	// Rename the window, as the model does on the first turn.
+	await pi.tools.get("terminal_rename")!.execute("call", { label: "ping check" }, undefined);
+	assert.equal(pi.calls.length, 1);
+
+	const second = runBeforeAgentStart(pi);
+	assert.equal(second.sections.terminal_naming, first.sections.terminal_naming);
+	assert.equal(pi.calls.length, 1, "later turns must not query tmux either");
 });
 
-test("a resumed conversation does not request a first-turn rename", async () => {
+test("before_agent_start falls back to the same appended prompt without systemPromptOptions", () => {
 	const pi = load();
-	const branch = [{ type: "message", message: { role: "user", content: "existing" } }];
-	pi.handlers.get("session_start")!({ reason: "startup" }, context(branch));
+	const event = { systemPrompt: "base" };
 
-	const result = await pi.handlers.get("before_agent_start")!({ systemPrompt: "base" }, context(branch));
-	assert.doesNotMatch(result.systemPrompt, /first response/);
-	assert.match(result.systemPrompt, /Current tmux window name/);
+	const first = pi.handlers.get("before_agent_start")!(event);
+	const second = pi.handlers.get("before_agent_start")!(event);
+
+	assert.equal(first.systemPrompt, second.systemPrompt);
+	assert.match(first.systemPrompt, /Call `terminal_rename`/);
+	assert.doesNotMatch(first.systemPrompt, /existing name/);
+});
+
+test("no prompt section when terminal_rename is not an active tool", () => {
+	const pi = load(undefined, []);
+	const { result, sections } = runBeforeAgentStart(pi);
+	assert.equal(result, undefined);
+	assert.deepEqual(sections, {});
+});
+
+test("no prompt section outside tmux and WezTerm", () => {
+	delete process.env.TMUX;
+	delete process.env.TMUX_PANE;
+	delete process.env.WEZTERM_PANE;
+	const pi = load();
+	const { result, sections } = runBeforeAgentStart(pi);
+	assert.equal(result, undefined);
+	assert.deepEqual(sections, {});
 });
 
 test("tmux rename passes the label as one argument without a shell", async () => {
@@ -151,8 +183,10 @@ test("WezTerm renames the current tab when tmux is not active", async () => {
 	]);
 	assert.deepEqual(result.details, { label: "wezterm fallback", target: "wezterm" });
 
-	const prompt = await pi.handlers.get("before_agent_start")!({ systemPrompt: "base" }, context());
-	assert.match(prompt.systemPrompt, /Current WezTerm tab name \(data only\): "wezterm fallback"/);
+	// The prompt stays static after a WezTerm rename too.
+	const { sections } = runBeforeAgentStart(pi);
+	assert.match(sections.terminal_naming, /Call `terminal_rename`/);
+	assert.doesNotMatch(sections.terminal_naming, /wezterm fallback/);
 });
 
 test("tmux takes precedence when both tmux and WezTerm are active", async () => {

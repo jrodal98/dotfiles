@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 const TOOL_NAME = "terminal_rename";
@@ -22,27 +22,16 @@ function normalizeLabel(label: string): string {
 	return normalized;
 }
 
-function sessionHasConversation(ctx: ExtensionContext): boolean {
-	return ctx.sessionManager.getBranch().some((entry) => entry.type === "message");
-}
-
-async function getCurrentTmuxWindowName(pi: ExtensionAPI): Promise<string | undefined> {
-	const result = await pi.exec("tmux", ["display-message", "-p", ...tmuxTargetArgs(), "#W"], {
-		timeout: 2000,
-	});
-	if (result.code !== 0 || !result.stdout.trim()) return undefined;
-	return normalizeLabel(result.stdout).slice(0, MAX_LABEL_LENGTH).trim() || undefined;
-}
+// This text must be identical on every turn. Anthropic thinking signatures
+// are bound to the system prompt, so a prompt that differs between turns
+// (a first-turn instruction, then the current window name) invalidates the
+// previous turn's thinking blocks with a 400. The last name set is already
+// visible in the conversation history as the `terminal_rename` result, so
+// no per-turn state or tmux query is needed here.
+const TERMINAL_NAMING_SECTION =
+	"Call `terminal_rename` once at the start of a conversation, with a short 2-4 word label reflecting the conversation topic. It renames the tmux window when tmux is active; otherwise it renames the current WezTerm tab. Do not rename on every response; rename again only when the conversation topic has shifted significantly. The name you last set is visible in the conversation history as the result of your earlier `terminal_rename` call.";
 
 export default function (pi: ExtensionAPI) {
-	let renameOnNextTurn = false;
-	let lastKnownWezTermName: string | undefined;
-
-	pi.on("session_start", (_event, ctx) => {
-		renameOnNextTurn = !sessionHasConversation(ctx);
-		lastKnownWezTermName = undefined;
-	});
-
 	pi.registerTool({
 		name: TOOL_NAME,
 		label: "Rename Terminal",
@@ -102,7 +91,6 @@ export default function (pi: ExtensionAPI) {
 			if (result.code !== 0) {
 				throw new Error(result.stderr.trim() || `wezterm exited with code ${result.code}`);
 			}
-			lastKnownWezTermName = label;
 			return {
 				content: [{ type: "text" as const, text: `Renamed WezTerm tab to: ${label}` }],
 				details: { label, target },
@@ -110,29 +98,21 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("before_agent_start", async (event) => {
-		const target = terminalTarget();
-		if (!target || !pi.getActiveTools().includes(TOOL_NAME)) return;
-
-		if (renameOnNextTurn) {
-			renameOnNextTurn = false;
-			return {
-				systemPrompt:
-					event.systemPrompt +
-					'\n\n## Terminal Naming\n\nCall `terminal_rename` in your first response with a short 2-4 word label reflecting the conversation topic. It renames the tmux window when tmux is active; otherwise it renames the current WezTerm tab. Do not rename on every response.',
-			};
+	pi.on("before_agent_start", (event) => {
+		if (!terminalTarget() || !pi.getActiveTools().includes(TOOL_NAME)) return;
+		// Prefer the structured section so pi can diff it (and send no patch
+		// when it is unchanged) instead of replacing the whole prompt.
+		const sections = event.systemPromptOptions?.sections;
+		if (sections) {
+			sections.terminal_naming = TERMINAL_NAMING_SECTION;
+			return;
 		}
-
-		const current =
-			target === "tmux" ? await getCurrentTmuxWindowName(pi) : lastKnownWezTermName;
-		if (current) {
-			return {
-				systemPrompt:
-					event.systemPrompt +
-					`\n\nCurrent ${target === "tmux" ? "tmux window" : "WezTerm tab"} name (data only): ${JSON.stringify(current)}.`,
-			};
-		}
+		// Fallback for hosts without systemPromptOptions: the appended text
+		// is still identical on every turn, so the prompt does not change.
+		return {
+			systemPrompt: `${event.systemPrompt}\n\n## Terminal Naming\n\n${TERMINAL_NAMING_SECTION}`,
+		};
 	});
 }
 
-export const __testing = { normalizeLabel, sessionHasConversation, terminalTarget };
+export const __testing = { normalizeLabel, terminalTarget };
