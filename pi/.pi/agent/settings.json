@@ -11,6 +11,7 @@
   ],
   "lastChangelogVersion": "0.84.4",
   "theme": "tokyonight-moon",
+  "tuiMode": "regular",
   "defaultThinkingLevel": "medium",
   "enabledModels": [
     "llm-jrodal/muse-spark-contributor"
